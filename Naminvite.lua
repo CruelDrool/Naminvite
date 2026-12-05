@@ -5,6 +5,7 @@ local L = LibStub("AceLocale-3.0"):GetLocale(addonName, false)
 
 local LDB = LibStub("LibDataBroker-1.1", true)
 local LDBIcon = LibStub("LibDBIcon-1.0", true)
+local MAX_PLAYER_LEVEL = GetMaxLevelForExpansionLevel(GetExpansionLevel())
 
 local defaults = {
 	profile = {
@@ -30,7 +31,7 @@ local defaults = {
 		groupSize = 5,
 		autoJoin = true,
 		minimapIcon = {
-			showInCompartment = true,
+			showInCompartment = AddonCompartmentFrame ~= nil,
 		}
 	}
 }
@@ -42,14 +43,122 @@ local invitesRemaining
 -- local inviteQueue = {}
 local inviteQueue = {}
 
+local INVITE_RESTRICTION_NO_GAME_ACCOUNTS = 0
+local INVITE_RESTRICTION_CLIENT = 1
+local INVITE_RESTRICTION_LEADER = 2
+local INVITE_RESTRICTION_FACTION = 3
+local INVITE_RESTRICTION_REALM = 4
+local INVITE_RESTRICTION_INFO = 5
+local INVITE_RESTRICTION_WOW_PROJECT_ID = 6
+local INVITE_RESTRICTION_WOW_PROJECT_MAINLINE = 7
+local INVITE_RESTRICTION_WOW_PROJECT_CLASSIC = 8
+local INVITE_RESTRICTION_NONE = 9
+local INVITE_RESTRICTION_MOBILE = 10
+local INVITE_RESTRICTION_REGION = 11
+local INVITE_RESTRICTION_QUEST_SESSION = 12
+local INVITE_RESTRICTION_GAME_MODE = 13
+
+local CLASS_ID_TO_GAME_MODE = {
+	[14] = Enum.GameMode.Plunderstorm,
+	[15] = Enum.GameMode.WoWHack,
+}
+
+---@param gameAccountInfo BNetGameAccountInfo
+---@return boolean
+local function BNCanInviteByGameMode(gameAccountInfo)
+	-- This lookup should be replaced with a separate field instead of relying on classID.
+	local otherGameMode = CLASS_ID_TO_GAME_MODE[gameAccountInfo.classID]
+	local activeGameMode = C_GameRules.GetActiveGameMode()
+
+	if otherGameMode then
+		-- If we're both in the same game mode, we can invite them.
+		return otherGameMode == activeGameMode
+	else
+		-- If we're both in standard we can invite them.
+		return activeGameMode == Enum.GameMode.Standard
+	end
+end
+
+---@param gameAccountInfo BNetGameAccountInfo
+---@return number restriction
+local function BNGetInviteRestriction(gameAccountInfo)
+	local currentPlayerFactionGroup = UnitFactionGroup("player")
+	local currentPlayerRealmID = GetRealmID()
+	local restriction = INVITE_RESTRICTION_NO_GAME_ACCOUNTS
+	if gameAccountInfo.clientProgram == BNET_CLIENT_WOW then
+		if gameAccountInfo.wowProjectID ~= WOW_PROJECT_ID then
+			if gameAccountInfo.wowProjectID == WOW_PROJECT_CLASSIC then
+				restriction = max(INVITE_RESTRICTION_WOW_PROJECT_CLASSIC, restriction)
+			elseif gameAccountInfo.wowProjectID == WOW_PROJECT_MAINLINE then
+				restriction = max(INVITE_RESTRICTION_WOW_PROJECT_MAINLINE, restriction)
+			else
+				restriction = max(INVITE_RESTRICTION_WOW_PROJECT_ID, restriction)
+			end
+
+		-- Party info isn't available in the front end yet.
+		elseif C_PartyInfo and ((not C_PartyInfo.CanFormCrossFactionParties() or C_QuestSession.Exists()) and gameAccountInfo.factionName ~= currentPlayerFactionGroup) then
+			if C_QuestSession.Exists() then
+				restriction = max(INVITE_RESTRICTION_QUEST_SESSION, restriction)
+			elseif not C_PartyInfo.CanFormCrossFactionParties() then
+				restriction = max(INVITE_RESTRICTION_FACTION, restriction)
+			end
+		elseif gameAccountInfo.realmID == 0 then
+			restriction = max(INVITE_RESTRICTION_INFO, restriction)
+		elseif gameAccountInfo.wowProjectID == WOW_PROJECT_CLASSIC and gameAccountInfo.realmID ~= currentPlayerRealmID then
+			restriction = max(INVITE_RESTRICTION_REALM, restriction)
+		elseif not gameAccountInfo.isInCurrentRegion then
+			restriction = INVITE_RESTRICTION_REGION
+		elseif not BNCanInviteByGameMode(gameAccountInfo) then
+			restriction = INVITE_RESTRICTION_GAME_MODE
+		else
+			-- there is at lease 1 game account that can be invited
+			restriction = INVITE_RESTRICTION_NONE
+		end
+	else
+		restriction = max(INVITE_RESTRICTION_CLIENT, restriction)
+	end
+
+	return restriction
+end
+
+
+local function PlayerIsInParty(guid)
+	local unit = IsInRaid() and 'raid' or 'party'
+	for i=1, GetNumGroupMembers() do
+		if UnitGUID(unit..i) == guid then
+			return true
+		end
+	end
+
+	return false
+end
+
 local function PlayerIsFriend(guid)
 	if not guid then return false end
-	local numFriends = C_FriendList.GetNumFriends()
-	if numFriends > 0 then
+
+	local numFriends, numFriendsOnline = C_FriendList.GetNumFriends(), C_FriendList.GetNumOnlineFriends()
+
+	if numFriends > 0 and numFriendsOnline > 0 then
 		for i = 1, numFriends do
 			local info = C_FriendList.GetFriendInfoByIndex(i)
 			if info.guid == guid then
 				return true
+			end
+		end
+	end
+
+	numFriends, numFriendsOnline = BNGetNumFriends()
+
+	if numFriends > 0 and numFriendsOnline > 0 then
+		for i = 1, numFriends do
+			local numGameAccounts = C_BattleNet.GetFriendNumGameAccounts(i)
+			if numGameAccounts > 0 then
+				for j = 1, numGameAccounts do
+					local gameAccountInfo = C_BattleNet.GetFriendGameAccountInfo(i, j)
+					if gameAccountInfo and gameAccountInfo.playerGuid == guid then
+						return true
+					end
+				end
 			end
 		end
 	end
@@ -98,11 +207,14 @@ function MatchKeywords(text)
 	return false
 end
 
-local function getQueueSize()
-	return table.getn(inviteQueue)
+---@class Queue
+local Queue = {}
+
+function Queue.GetQueueSize()
+	return #inviteQueue
 end
 
-local function removeFromQueue(player)
+function Queue.RemoveFromQueue(player)
 	for k,v in ipairs(inviteQueue) do
 		if v[1] == player then
 			table.remove(inviteQueue,k)
@@ -110,7 +222,7 @@ local function removeFromQueue(player)
 	end
 end
 
-local function BNremoveFromQueue(presenceID)
+function Queue.BNremoveFromQueue(presenceID)
 	for k,v in ipairs(inviteQueue) do
 		if v[6] == presenceID then
 			table.remove(inviteQueue,k)
@@ -118,7 +230,7 @@ local function BNremoveFromQueue(presenceID)
 	end
 end
 
-local function isInQueue(player)
+function Queue.IsInQueue(player)
 	for k,v in ipairs(inviteQueue) do
 		if v[1] == player then
 			return true, v[2], k
@@ -127,7 +239,7 @@ local function isInQueue(player)
 	return false, false, nil
 end
 
-local function BNisInQueue(presenceID)
+function Queue.BNisInQueue(presenceID)
 	for k,v in ipairs(inviteQueue) do
 		if v[6] == presenceID then
 			return true, v[2], k
@@ -136,14 +248,14 @@ local function BNisInQueue(presenceID)
 	return false, false, nil
 end
 
-local function addToQueue(player,toonID,presenceID)
-	if not isInQueue(player) then
-		-- table.insert(inviteQueue,getQueueSize()+1,{player,false,0,0,toonID,presenceID})
+function Queue.AddToQueue(player,toonID,presenceID)
+	if not Queue.IsInQueue(player) then
+		-- table.insert(inviteQueue,Queue.GetQueueSize()+1,{player,false,0,0,toonID,presenceID})
 		table.insert(inviteQueue,{player,false,0,0,toonID,presenceID})
 	end
 end
 
-local function spotInQueue(player)
+function Queue.SpotInQueue(player)
 	for k,v in ipairs(inviteQueue) do
 		if v[1] == player then
 			return k
@@ -151,7 +263,7 @@ local function spotInQueue(player)
 	end
 end
 
-local function BNspotInQueue(presenceID)
+function Queue.BNspotInQueue(presenceID)
 	for k,v in ipairs(inviteQueue) do
 		if v[6] == presenceID then
 			return k
@@ -159,7 +271,7 @@ local function BNspotInQueue(presenceID)
 	end
 end
 
-local function retryInvite(player)
+function Queue.RetryInvite(player)
 	for _,v in ipairs(inviteQueue) do
 		if v[1] == player then
 			v[4] = math.floor(GetTime())+addon.db.profile.retryInterval
@@ -168,7 +280,7 @@ local function retryInvite(player)
 	end
 end
 
-local function setTimeOut(player)
+function Queue.SetTimeOut(player)
 	for _,v in ipairs(inviteQueue) do
 		if v[1] == player then
 			v[3] = GetTime()+60
@@ -177,70 +289,91 @@ local function setTimeOut(player)
 	end
 end
 
-local function clearQueue()
-	inviteQueue = {}
+function Queue.ClearQueue()
+	wipe(inviteQueue)
+end
+
+local function ChatSystemMessage(message)
+	local color = ChatTypeInfo["SYSTEM"]
+	for i = 1, NUM_CHAT_WINDOWS do
+		local chatframe = _G["ChatFrame"..i]
+		for _,v in ipairs(chatframe.messageTypeList) do
+			if v == "SYSTEM" then
+				chatframe:AddMessage(message,color.r,color.g,color.b)
+				break
+			end
+		end
+	end
+end
+
+local function GroupMembers(reversed, forceParty)
+	local unit  = (not forceParty and IsInRaid()) and 'raid' or 'party'
+	local numGroupMembers = (forceParty or not IsInRaid()) and GetNumSubgroupMembers() or GetNumGroupMembers()
+	local i = reversed and numGroupMembers or (unit == 'party' and 0 or 1)
+	return function()
+		local ret
+		if i == 0 and unit == 'party' then
+			ret = 'player'
+		elseif i <= numGroupMembers and i > 0 then
+			ret = unit .. i
+		end
+		i = i + (reversed and -1 or 1)
+		return ret
+	end
 end
 
 local function ForceConvertToRaid()
-	for i=1,GetNumGroupMembers()-1 do
+	if UnitLevel("player") < MIN_RAID_LEVEL then return end
+	local units = {}
+	for i = 1, GetNumSubgroupMembers() do
 		local unit = "party"..i
 		local level = UnitLevel(unit)
 		if level < MIN_RAID_LEVEL then
-			UninviteUnit(unit)
+			table.insert(units, unit)
 		end
 	end
+
+	if #units == GetNumSubgroupMembers() then return end
+
+	for _, unit in ipairs(units) do
+		UninviteUnit(unit)
+	end
+
 	C_PartyInfo.ConvertToRaid()
 end
 
-	--[[
-	foo > bar: foo greater than bar 
-	foo < bar: foo less than bar
-	foo >= foo: greater than or equal to bar
-	foo <= bar: foo less than or equal to bar
-	--]]
-
 local function CanConvertToRaid()
-	if UnitLevel("player") < MIN_RAID_LEVEL then return false end
-	for i=1,GetNumGroupMembers()-1 do
-		local unit = "party"..i
-		local level = UnitLevel(unit)
-		if level > MIN_RAID_LEVEL then
-			return true
+	for unit in GroupMembers() do
+		if UnitLevel(unit) < MIN_RAID_LEVEL then
+			return false
 		end
 	end
-	return false
+
+	return true
 end
 
 local function AttemptConvertToRaid()
 	local p = {}
-	for i=1,GetNumGroupMembers()-1 do
-		local unit = "party"..i
+
+	for unit in GroupMembers() do
 		local level = UnitLevel(unit)
 		if level < MIN_RAID_LEVEL then
-			table.insert(p,tostring("|c"..RAID_CLASS_COLORS[select(2,UnitClass(unit))].colorStr..UnitName(unit).."|r".." ("..level..")"))
+			local classFileName = select(2,UnitClass(unit))
+			local name = C_ClassColor.GetClassColor(classFileName):WrapTextInColorCode(UnitName(unit))
+			table.insert(p, ("%s (%d)"):format(name, level))
 		end
 	end
-	
-	if UnitLevel("player") < MIN_RAID_LEVEL then
-		table.insert(p,tostring("|c"..RAID_CLASS_COLORS[select(2,UnitClass(unit))].colorStr..UnitName("player").."|r".." ("..UnitLevel("player")..")"))
-	end
-	
-	if table.getn(p) > 0 then
+
+	if #p > 0 then
 		local message = L["Invitations paused."]
-		if table.getn(p) == 1 then
-			message = message.. " "..string.format(L["The following player is too low level for raid: %s"],table.concat(p,", "))
+		if #p == 1 then
+			message = ("%s %s"):format(message, L["The following player is too low level for raid: %s"]:format(p[1]))
 		else
-			message = message.. " "..string.format(L["The following players are too low level for raid: %s"],table.concat(p,", "))
+			message = ("%s %s"):format(message, L["The following players are too low level for raid: %s"]:format(table.concat(p,", ")))
 		end
-		local color = ChatTypeInfo["SYSTEM"]
-		for i = 1, NUM_CHAT_WINDOWS do
-			local chatframe = _G["ChatFrame"..i]
-			for _,v in ipairs(chatframe.messageTypeList) do
-				if v == "SYSTEM" then
-					chatframe:AddMessage(message,color.r,color.g,color.b)
-				end
-			end
-		end
+
+		ChatSystemMessage(message)
+
 	else
 		C_PartyInfo.ConvertToRaid()
 	end
@@ -253,8 +386,8 @@ local function invFromQueue(self, elapsed)
 	local now = GetTime()
 	if not (prevInvFromQueueRun < now - 1) then return end
 	prevInvFromQueueRun = now
-	-- if getQueueSize() == 0 then return end
-	local db = addon.db.profile
+	-- if Queue.GetQueueSize() == 0 then return end
+	local db = addon.db.profile or {}
 	local groupSize = db.groupSize
 	local autoConvertThreshold = db.autoConvertThreshold
 
@@ -265,65 +398,61 @@ local function invFromQueue(self, elapsed)
 			groupSize = 5
 		end
 	end
-	
+
 	if db.autoConvertOnlyOverFive then
 		autoConvertThreshold = 5
 	end
-	
+
 	local invitedPlayers = 0
 	for _,v in ipairs(inviteQueue) do
-		if v[2] and GetTime() >= v[3] then
-			removeFromQueue(v[1])
+		if v[2] and now >= v[3] then
+			Queue.RemoveFromQueue(v[1])
 		end
-		
+
 		if v[2] then
 			invitedPlayers = invitedPlayers + 1
 		end
 	end
-	
+
 	if GetNumGroupMembers() == 0 then
 		invitesRemaining = groupSize - 1 - invitedPlayers
 	elseif GetNumGroupMembers() >= 2 then
 		invitesRemaining = groupSize - GetNumGroupMembers() - invitedPlayers
 	end
-	
-	addon:UpdateDisplay()
-	
 
-	
+	addon:UpdateDisplay()
+
 	-- if db.autoConvertToRaid and db.limitGroupSize and UnitIsGroupLeader("player") and not IsInRaid() and not HasLFGRestrictions() and (GetNumGroupMembers() + invitedPlayers >= autoConvertThreshold and groupSize > autoConvertThreshold) then
-	-- if db.autoConvertToRaid and db.limitGroupSize and UnitIsGroupLeader("player") and not IsInRaid() and not HasLFGRestrictions() and (GetNumGroupMembers() + getQueueSize() >= autoConvertThreshold and groupSize > autoConvertThreshold) then
-	if db.autoConvertToRaid and db.limitGroupSize and UnitIsGroupLeader("player") and not IsInRaid() and not HasLFGRestrictions() and (GetNumGroupMembers() + getQueueSize() > autoConvertThreshold and groupSize > autoConvertThreshold) then
+	-- if db.autoConvertToRaid and db.limitGroupSize and UnitIsGroupLeader("player") and not IsInRaid() and not HasLFGRestrictions() and (GetNumGroupMembers() + Queue.GetQueueSize() >= autoConvertThreshold and groupSize > autoConvertThreshold) then
+	if db.autoConvertToRaid and db.limitGroupSize and UnitIsGroupLeader("player") and not IsInRaid() and not HasLFGRestrictions() and (GetNumGroupMembers() + Queue.GetQueueSize() > autoConvertThreshold and groupSize > autoConvertThreshold) then
 		-- C_PartyInfo.ConvertToRaid()
 		-- Stop inviting until it's a raid. Check if you can convert (check for those under level 10).
 		-- Send out a whisper to the unlucky sod that doesn't get an invite until the it's a raid?
 		if not self.pause then
 			AttemptConvertToRaid()
-			self.pause = true		
+			self.pause = true
 		end
 		-- Let the the function for GROUP_ROSTER_UPDATE determine if we can convert to a raid.
 	elseif self.pause then
 		self.pause = false
 	end
-	
+
 	if self.pause then
-		local lastAdded = getQueueSize()
+		local lastAdded = Queue.GetQueueSize()
 		if lastAdded > 0 and lastAdded ~= self.lastAdded then
 			local user = inviteQueue[lastAdded]
 			if user[6] then
 				local presenceID = user[6]
 				
-				BNSendWhisper(presenceID,string.format(L["You are #%s in the queue."],BNspotInQueue(presenceID)).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword))
+				C_BattleNet.SendWhisper(presenceID,string.format(L["You are #%s in the queue."],Queue.BNspotInQueue(presenceID)).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword))
 			else
 				local player = user[1]
-				C_ChatInfo.SendChatMessage(string.format(L["You are #%s in the queue."],spotInQueue(player)).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, player)			
+				C_ChatInfo.SendChatMessage(string.format(L["You are #%s in the queue."],Queue.SpotInQueue(player)).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, player)			
 			end
-			
 			self.lastAdded = lastAdded
 		end
-		 
 	end
-	
+
 	if not self.pause then
 		for _,v in ipairs(inviteQueue) do
 			--[[
@@ -335,29 +464,27 @@ local function invFromQueue(self, elapsed)
 			Presence ID: v[6]
 			--]]
 			-- if v[2] and GetTime() >= v[3] then
-				-- removeFromQueue(v[1])
+				-- Queue.RemoveFromQueue(v[1])
 			-- end
-			
+
 			if v[2] and math.floor(GetTime()) == v[4] then
 				v[4] = 1
 				v[2] = false
 			end
-			
+
 			if not v[2] and invitesRemaining > 0 then
 				if v[5] then -- BNetWhispers
-					BNInviteFriend(v[5])
+					C_BattleNet.InviteFriend(v[5])
 				else
 					C_PartyInfo.InviteUnit(v[1])
 				end
 				v[2] = true
-				
+
 				if v[4] == 0 then
 					v[3] = GetTime()+60
 				end
 				break
 			end
-			
-
 		end
 	end
 end
@@ -372,13 +499,13 @@ function addon:OnInitialize()
 	self.db.RegisterCallback(self, "OnProfileChanged", "UpdateConfigs")
 	self.db.RegisterCallback(self, "OnProfileCopied", "UpdateConfigs")
 	self.db.RegisterCallback(self, "OnProfileReset", "UpdateConfigs")
-	
+
 	self:SetupOptions()
 	self.OnUpdate = CreateFrame("Frame")
 	self.OnUpdate.pause = false
 	self.OnUpdate:SetScript("OnUpdate",invFromQueue)
 	-- groupMembers = GetNumGroupMembers()
-	
+
 	if LDB then
 		self.LDBObj = LibStub("LibDataBroker-1.1"):NewDataObject(addonName, {
 			-- type = "launcher",
@@ -410,14 +537,12 @@ function addon:OnInitialize()
 		if LDBIcon then
 			LDBIcon:Register(addonName, self.LDBObj, self.db.profile.minimapIcon)
 		end
-		
+
 		hooksecurefunc(addon,"UpdateDisplay", function()
-			self.LDBObj.text = getQueueSize()
+			self.LDBObj.text = tostring(Queue.GetQueueSize())
 		end)
-		
 	end
-	
-	
+
 end
 
 local function filterIncoming(self, event, msg)
@@ -436,7 +561,7 @@ function addon:OnEnable()
 	self:RegisterEvent("GROUP_ROSTER_UPDATE")
 	self:RegisterEvent("CHAT_MSG_SYSTEM")
 	self:RegisterEvent("PARTY_INVITE_REQUEST")
-	
+
 	ChatFrame_AddMessageEventFilter("CHAT_MSG_WHISPER", filterIncoming)
 	ChatFrame_AddMessageEventFilter("CHAT_MSG_BN_WHISPER", filterIncoming)
 	if LDB and LDBIcon then
@@ -481,8 +606,7 @@ addon.Options = {
 			desc = L["Show a Icon to open the config at the Minimap"],
 			get = function() return not addon.db.profile.minimapIcon.hide end,
 			set = function(info, value) addon.db.profile.minimapIcon.hide = not value; LDBIcon[value and "Show" or "Hide"](LDBIcon, addonName) end,
-			-- disabled = function() return not LDBIcon end,
-			disabled = function() return not LDBTitan end,
+			disabled = not (_G["LDBTitan"] or AddonCompartmentFrame),
 		},
 		general = {
 			order = 3,
@@ -517,7 +641,7 @@ addon.Options = {
 							name = L["Keywords"],
 							desc = L["Seperated by comma."],
 							get = function()
-								if table.getn(addon.db.profile.keywords) == 1 then
+								if #addon.db.profile.keywords == 1 then
 									return addon.db.profile.keywords[1]
 								else
 									return table.concat(addon.db.profile.keywords,",")
@@ -553,18 +677,26 @@ addon.Options = {
 							get = function() return addon.db.profile.caseSensitive end,
 							set = function(info, value) addon.db.profile.caseSensitive = value; end,
 						},
-						guild = {
+						BNetWhispers = {
 							order = 4,
+							type = "toggle",
+							width = "full",
+							name = L["Battle.net Whispers"],
+							desc = L["Allow invites from Battle.net Whispers."],
+							get = function() return addon.db.profile.BNetWhispers end,
+							set = function(info, value) addon.db.profile.BNetWhispers = value; end,
+						},
+						guild = {
+							order = 5,
 							type = "toggle",
 							width = "full",
 							name = L["Guild only invites"],
 							-- desc = "",
 							get = function() return addon.db.profile.guildOnly end,
 							set = function(info, value) addon.db.profile.guildOnly = value; end,
-							disabled = function() return not IsInGuild() end
 						},
 						friends = {
-							order = 5,
+							order = 6,
 							type = "toggle",
 							width = "full",
 							name = L["Allow friends"],
@@ -572,16 +704,6 @@ addon.Options = {
 							get = function() return addon.db.profile.friendsAllowed end,
 							set = function(info, value) addon.db.profile.friendsAllowed = value; end,
 							disabled = function() return not addon.db.profile.guildOnly end
-						},
-						BNetWhispers = {
-							order = 6,
-							type = "toggle",
-							width = "full",
-							name = L["Battle.net Whispers"],
-							desc = L["Allow invites from Battle.net Whispers."],
-							get = function() return addon.db.profile.BNetWhispers end,
-							set = function(info, value) addon.db.profile.BNetWhispers = value; end,
-							disabled = function() return not addon.db.profile.friendsAllowed or not addon.db.profile.guildOnly end
 						},
 						limitgroupsize = {
 							order = 7,
@@ -643,6 +765,7 @@ addon.Options = {
 					},
 				},
 				level = {
+					hidden = true,
 					order = 4,
 					type = "group",
 					name = L["Level range"],
@@ -728,78 +851,77 @@ addon.Options = {
 	}
 }
 
-function addon:CHAT_MSG_WHISPER(event, msg, player, languageName, channelName, playerName2, specialFlags, zoneChannelID, channelIndex, channelBaseName, languageID, lineID, guid, bnSenderID, isMobile, isSubtitle, hideSenderInLetterbox, supressRaidIcons)
-	if issecretvalue(msg) or issecretvalue(player) or issecretvalue(guid) then return end
-
+function addon:CHAT_MSG_WHISPER(event, msg, playerName, languageName, channelName, playerName2, specialFlags, zoneChannelID, channelIndex, channelBaseName, languageID, lineID, guid, bnSenderID, isMobile, isSubtitle, hideSenderInLetterbox, supressRaidIcons)
 	if not self.db.profile.enabled then return end
-	local db = self.db.profile
-	player = player:gsub("-"..GetRealmName(),"")
+
+	if issecretvalue(msg) or issecretvalue(playerName) or issecretvalue(guid) then return end
+
+	local db = self.db.profile or {}
+	playerName = playerName:gsub("-"..GetNormalizedRealmName(),"")
 	-- if (string.find(string.lower(msg), "^"..db.keyword.."$")) then
 	if MatchKeywords(msg) then
-		if UnitInParty(player) then
-			C_ChatInfo.SendChatMessage(L["You are already in my group!"], "WHISPER", nil, player)
+		if PlayerIsInParty(guid) then
+			C_ChatInfo.SendChatMessage(L["You are already in my group!"], "WHISPER", nil, playerName)
 			return
 		end
 
-		local playerIsInQueue, invited, numberInQueue = isInQueue(player)
+		local playerIsInQueue, invited, numberInQueue = Queue.IsInQueue(playerName)
 
 		if playerIsInQueue then
 			if not invited then
-				C_ChatInfo.SendChatMessage(string.format(L["You are #%s in the queue."],numberInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, player)
+				C_ChatInfo.SendChatMessage(string.format(L["You are #%s in the queue."],numberInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, playerName)
 			else
-				C_ChatInfo.SendChatMessage(L["Accept the group invitation, please."], "WHISPER", nil, player)
+				C_ChatInfo.SendChatMessage(L["Accept the group invitation, please."], "WHISPER", nil, playerName)
 			end
+
 			return
 		end
 
-		if UnitIsGroupLeader("player") or (UnitIsGroupAssistant("player") and IsInRaid()) or GetNumGroupMembers() == 0 then
-			local attemptInvite = false
+		local canInvitePlayers = UnitIsGroupLeader("player") or (UnitIsGroupAssistant("player") and IsInRaid()) or GetNumGroupMembers() == 0
 
-			if db.guildOnly and IsInGuild() then
-				if IsGuildMember(guid) or (db.friendsAllowed and PlayerIsFriend(guid)) then
-					attemptInvite = true
-				end
-			else
-				attemptInvite = true
-			end
+		if not canInvitePlayers then return end
 
-			if not attemptInvite then return end
+		local attemptInvite = true
 
-			addToQueue(player)
-
-			if invitesRemaining <= 0 then
-				local numInQueue = spotInQueue(player)
-				if self.OnUpdate.pause then
-					self.OnUpdate.lastAdded = numInQueue
-				end
-				C_ChatInfo.SendChatMessage(string.format(L["The group is full but you have been added to the queue as #%s."], numInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, player)
-			end
+		if db.guildOnly then
+			attemptInvite = (IsInGuild() and IsGuildMember(guid)) or (db.friendsAllowed and PlayerIsFriend(guid))
 		end
 
+		if not attemptInvite then return end
+
+		Queue.AddToQueue(playerName)
+
+		if invitesRemaining <= 0 then
+			local numInQueue = Queue.SpotInQueue(playerName)
+			if self.OnUpdate.pause then
+				self.OnUpdate.lastAdded = numInQueue
+			end
+			C_ChatInfo.SendChatMessage(string.format(L["The group is full but you have been added to the queue as #%s."], numInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword), "WHISPER", nil, playerName)
+		end
 	elseif (string.find(string.lower(msg), "^"..db.removeKeyword.."$")) then
-		if UnitInParty(player) then
-			C_ChatInfo.SendChatMessage(L["Leave the group."], "WHISPER", nil, player)
+		if PlayerIsInParty(guid) then
+			C_ChatInfo.SendChatMessage(L["Leave the group."], "WHISPER", nil, playerName)
 			return
 		end
-		local playerIsInQueue, invited = isInQueue(player)
+		local playerIsInQueue, invited = Queue.IsInQueue(playerName)
 		if playerIsInQueue then
 			if not invited then
-				removeFromQueue(player)
-				C_ChatInfo.SendChatMessage(L["You have been removed from the queue."], "WHISPER", nil, player)
+				Queue.RemoveFromQueue(playerName)
+				C_ChatInfo.SendChatMessage(L["You have been removed from the queue."], "WHISPER", nil, playerName)
 			else
-				C_ChatInfo.SendChatMessage(L["Decline the group invitation."], "WHISPER", nil, player)
+				C_ChatInfo.SendChatMessage(L["Decline the group invitation."], "WHISPER", nil, playerName)
 			end
 		end
 	end
 end
 
 function addon:CHAT_MSG_BN_WHISPER(_, msg, ...)
+	if not self.db.profile.enabled then return end
+
 	if issecretvalue(msg) then return end
 
-	if not self.db.profile.enabled then return end
-	local db = self.db.profile
+	local db = self.db.profile or {}
 
-	if db.guildOnly and not db.friendsAllowed then return end
 	if not db.BNetWhispers then return end
 
 	local presenceID = select(12, ...)
@@ -808,7 +930,7 @@ function addon:CHAT_MSG_BN_WHISPER(_, msg, ...)
 
 	if MatchKeywords(msg) then
 
-		local playerIsInQueue, invited, numberInQueue = BNisInQueue(presenceID)
+		local playerIsInQueue, invited, numberInQueue = Queue.BNisInQueue(presenceID)
 		if playerIsInQueue then
 			if not invited then
 				C_BattleNet.SendWhisper(presenceID,string.format(L["You are #%s in the queue."],numberInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword))
@@ -817,76 +939,88 @@ function addon:CHAT_MSG_BN_WHISPER(_, msg, ...)
 			end
 			return
 		end
-		
-		if UnitIsGroupLeader("player") or (UnitIsGroupAssistant("player") and IsInRaid()) or GetNumGroupMembers() == 0 then
-			local index = BNGetFriendIndex(presenceID)
-			
-			if index then
-				local numToons = C_BattleNet.GetFriendNumGameAccounts(index)
-				
-				if numToons > 0 then
-				-- see if there is exactly one toon we could invite
-					local numValidToons = 0
-					local lastToonID
-					local player
-					local playerLevel
-					
-					for i = 1, numToons do
-						-- local _, toonName, client, realm, realmID, faction, _, _, _, _, level, _, _, _, _, toonID = C_BattleNet.GetFriendGameAccountInfo(index, i);
-						local info = C_BattleNet.GetFriendGameAccountInfo(index, i)
-						if info.clientProgram == BNET_CLIENT_WOW and info.realmID ~= 0 then
-							numValidToons = numValidToons + 1
-							lastToonID = info.gameAccountID
-							playerLevel = tonumber(info.characterLevel)
-							if info.realmName == GetRealmName() then
-								player = info.characterName
-							else
-								player = info.characterName.."-"..info.realmName:gsub(" ","")
-							end
-						end
-					end
-					
-					if numValidToons == 1 and not UnitInParty(player) then
-						
-						if db.checkLevel then
-						
-							if playerLevel < db.minLevel or playerLevel > db.maxLevel then
-								if db.minLevel == db.maxLevel then
-									BNSendWhisper(presenceID,string.format(L["Only those at level %s will be invited to this group."],db.minLevel))
-								else
-									BNSendWhisper(presenceID,string.format(L["Only those between level %s and %s will be invited to this group."],db.minLevel,db.maxLevel))
-								end
-								return
-							end			
-							
-							-- if IsInRaid() and playerLevel < MIN_RAID_LEVEL then
-							if (IsInRaid() or (db.autoConvertToRaid and db.limitGroupSize and not db.autoConvertOnlyOverFive and db.groupSize > db.autoConvertThreshold or (db.autoConvertToRaid and db.limitGroupSize and db.autoConvertOnlyOverFive and db.groupSize > 5))) and playerLevel < MIN_RAID_LEVEL then
-								BNSendWhisper(presenceID,string.format(L["You need to be at least level %s to be invited to a raid group."],MIN_RAID_LEVEL))
-								return
-							end
-						end
-						-- print(player)
-						addToQueue(player,lastToonID,presenceID)
 
-						if invitesRemaining <= 0 then
-							local numInQueue = BNspotInQueue(presenceID)
-							if self.OnUpdate.pause then
-								self.OnUpdate.lastAdded = numInQueue
-							end
-							BNSendWhisper(presenceID,string.format(L["The group is full but you have been added to the queue as #%s."], numInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword))
-						end
-					end
-				end
+		local canInvitePlayers = UnitIsGroupLeader("player") or (UnitIsGroupAssistant("player") and IsInRaid()) or GetNumGroupMembers() == 0
+
+		if not canInvitePlayers then return end
+
+		local friendIndex = BNGetFriendIndex(presenceID)
+
+		if not friendIndex then return end
+
+		local numGameAccounts = C_BattleNet.GetFriendNumGameAccounts(friendIndex)
+
+		if numGameAccounts == 0 then return end
+
+		local gameAccountInfo
+
+		for accountIndex = 1, numGameAccounts do
+			local info = C_BattleNet.GetFriendGameAccountInfo(friendIndex, accountIndex) or {}
+			if BNGetInviteRestriction(info) == INVITE_RESTRICTION_NONE then
+				gameAccountInfo = info
+				break
 			end
 		end
+
+		if not gameAccountInfo then return end
+
+		if PlayerIsInParty(gameAccountInfo.playerGuid) then
+			C_BattleNet.SendWhisper(presenceID,L["You are already in my group!"])
+			return
+		end
+
+		local attemptInvite = true
+
+		if db.guildOnly then
+			attemptInvite = (IsInGuild() and IsGuildMember(gameAccountInfo.playerGuid)) or db.friendsAllowed
+		end
+
+		if not attemptInvite then return end
+
+		local playerName
+
+		if gameAccountInfo.realmName == GetRealmName() then
+			playerName = gameAccountInfo.characterName
+		else
+			playerName = gameAccountInfo.characterName.."-"..gameAccountInfo.realmName:gsub(" ","")
+		end
+
+--[[
+		if db.checkLevel then
+			local playerLevel = gameAccountInfo.characterLevel
+
+			if playerLevel < db.minLevel or playerLevel > db.maxLevel then
+				if db.minLevel == db.maxLevel then
+					C_BattleNet.SendWhisper(presenceID,string.format(L["Only those at level %s will be invited to this group."],db.minLevel))
+				else
+					C_BattleNet.SendWhisper(presenceID,string.format(L["Only those between level %s and %s will be invited to this group."],db.minLevel,db.maxLevel))
+				end
+				return
+			end
+
+			if (IsInRaid() or (db.autoConvertToRaid and db.limitGroupSize and not db.autoConvertOnlyOverFive and db.groupSize > db.autoConvertThreshold or (db.autoConvertToRaid and db.limitGroupSize and db.autoConvertOnlyOverFive and db.groupSize > 5))) and playerLevel < MIN_RAID_LEVEL then
+				C_BattleNet.SendWhisper(presenceID,string.format(L["You need to be at least level %s to be invited to a raid group."],MIN_RAID_LEVEL))
+				return
+			end
+		end
+]]--
+		Queue.AddToQueue(playerName,gameAccountInfo.gameAccountID,presenceID)
+
+		if invitesRemaining <= 0 then
+			local numInQueue = Queue.BNspotInQueue(presenceID)
+			if self.OnUpdate.pause then
+				self.OnUpdate.lastAdded = numInQueue
+			end
+			C_BattleNet.SendWhisper(presenceID,string.format(L["The group is full but you have been added to the queue as #%s."], numInQueue).." "..string.format(L["Whisper '%s' to be removed."],db.removeKeyword))
+		end
 	elseif (string.find(string.lower(msg), "^"..db.removeKeyword.."$")) then
-		local playerIsInQueue, invited = BNisInQueue(presenceID)
+		local playerIsInQueue, invited = Queue.BNisInQueue(presenceID)
 		if playerIsInQueue then
 			if not invited then
-				BNremoveFromQueue(presenceID)
-				BNSendWhisper(presenceID,L["You have been removed from the queue."])
+				Queue.BNremoveFromQueue(presenceID)
+				C_BattleNet.SendWhisper(presenceID,L["You have been removed from the queue."])
 			else
-				BNSendWhisper(presenceID,L["Decline the group invitation."])
+				C_BattleNet.SendWhisper(presenceID,L["Decline the group invitation."])
 			end
 		end
 	end
@@ -895,18 +1029,17 @@ end
 function addon:GROUP_ROSTER_UPDATE()
 	if not self.db.profile.enabled then return end
 	local db = self.db.profile
-	
+
 	if self.OnUpdate.pause and CanConvertToRaid() then
 		self.OnUpdate.pause = false
 	end
-	
+
 	if not self.OnUpdate.pause and GetNumGroupMembers() == 0 then
 		-- Clear the queue and send out whispers about a disband?
 		-- Keep the queue and invite those in it?
 		-- Add option for keeping or clearing the queue.
-		clearQueue()
+		Queue.ClearQueue()
 	end
-	
 end
 
 function addon:CHAT_MSG_SYSTEM(_, msg)
@@ -919,36 +1052,36 @@ function addon:CHAT_MSG_SYSTEM(_, msg)
 
 	match, _, player = string.find(msg,JOINED_PARTY:gsub("%%s", pattern))
 	if match then
-		removeFromQueue(player)
+		Queue.RemoveFromQueue(player)
 	end
-	
+
 	match, _, player = string.find(msg,ERR_RAID_MEMBER_ADDED_S:gsub("%%s", pattern))
 	if match then
-		removeFromQueue(player)
+		Queue.RemoveFromQueue(player)
 	end
 
 	match, _, player = string.find(msg,ERR_ALREADY_IN_GROUP_S:gsub("%%s", pattern))
 	if match then
-		removeFromQueue(player)
+		Queue.RemoveFromQueue(player)
 	end
-	
+
 	match, _, player = string.find(msg,ERR_DECLINE_GROUP_S:gsub("%%s", pattern))
 	if match then
-		removeFromQueue(player)
+		Queue.RemoveFromQueue(player)
 	end
-	
+
 	match, _, player = string.find(msg,ERR_BAD_PLAYER_NAME_S:gsub("%%s", pattern))
 	if match then
-		retryInvite(player)
+		Queue.RetryInvite(player)
 	end
-	
+
 	match, _, player = string.find(msg,ERR_INVITE_PLAYER_S:gsub("%%s", pattern))
 	if match then
-		setTimeOut(player)
+		Queue.SetTimeOut(player)
 	end
-	
+
 	-- if string.find(msg,ERR_LEFT_GROUP_YOU) or string.find(msg,ERR_GROUP_DISBANDED) then 
-		-- clearQueue()
+		-- Queue.ClearQueue()
 	-- end
 	
 	
@@ -962,7 +1095,7 @@ function addon:CHAT_MSG_SYSTEM(_, msg)
 	-- for _,v in ipairs(messages) do
 		-- local match, _, player = string.find(msg,v:gsub("%%s", "(.+)"))
 		-- if match then
-			-- removeFromQueue(player)
+			-- Queue.RemoveFromQueue(player)
 			-- -- print(player)
 			-- break
 
@@ -971,12 +1104,12 @@ function addon:CHAT_MSG_SYSTEM(_, msg)
 		
 	-- if string.find(msg,ERR_BAD_PLAYER_NAME_S:gsub("%%s", "(.+)")) then
 		-- local _,_,player = string.find(msg,ERR_BAD_PLAYER_NAME_S:gsub("%%s", "(.+)"))
-		-- retryInvite(player)
+		-- Queue.RetryInvite(player)
 	-- end
 	
 	-- if string.find(msg,ERR_INVITE_PLAYER_S:gsub("%%s", "(.+)")) then
 		-- local _,_,player = string.find(msg,ERR_INVITE_PLAYER_S:gsub("%%s", "(.+)"))
-		-- setTimeOut(player)
+		-- Queue.SetTimeOut(player)
 	-- end
 	
 
@@ -987,22 +1120,22 @@ function addon:CHAT_MSG_SYSTEM(_, msg)
 	-- if string.find(msg,JOINED_PARTY:gsub("%%s", "(.+)")) then
 		-- -- local player = msg:gsub(JOINED_PARTY:gsub("%%s", ""),"")
 		-- local _,_,player = string.find(msg,JOINED_PARTY:gsub("%%s", "(.+)"))
-		-- removeFromQueue(player)
+		-- Queue.RemoveFromQueue(player)
 		-- -- if  UnitIsGroupLeader("player") and not IsInRaid() and db.autoConvertToRaid and (GetNumGroupMembers() >= db.autoConvertThreshold and db.groupSize > db.autoConvertThreshold) then
 			-- -- C_PartyInfo.ConvertToRaid()
 		-- -- end
 	-- end
 	-- if string.find(msg,ERR_ALREADY_IN_GROUP_S:gsub("%%s", "(.+)")) then 
 		-- _,_,player = string.find(msg,ERR_ALREADY_IN_GROUP_S:gsub("%%s", "(.+)"))
-		-- removeFromQueue(player)
+		-- Queue.RemoveFromQueue(player)
 	-- end
 	-- if string.find(msg,ERR_BAD_PLAYER_NAME_S:gsub("%%s", "(.+)")) then
 		-- _,_,player = string.find(msg,ERR_BAD_PLAYER_NAME_S:gsub("%%s", "(.+)"))
-		-- removeFromQueue(player)
+		-- Queue.RemoveFromQueue(player)
 	-- end
 	-- if string.find(msg,ERR_DECLINE_GROUP_S:gsub("%%s", "(.+)")) then 
 		-- _,_,player = string.find(msg,ERR_DECLINE_GROUP_S:gsub("%%s", "(.+)"))
-		-- removeFromQueue(player)
+		-- Queue.RemoveFromQueue(player)
 	-- end
 	
 
@@ -1026,7 +1159,7 @@ end
 	print(15, arg15)
 	print(16, arg16)
 ]]--
-function addon:PARTY_INVITE_REQUEST(event, player, isTank, isHealer, isDamage, isNativeRealm, allowMultipleRoles, guid, questSessionActive)
+function addon:PARTY_INVITE_REQUEST(event, player, isTank, isHealer, isDamage, isNativeRealm, isCrossShard, allowMultipleRoles, guid, questSessionActive)
 	-- if not self.db.profile.enabled then return end
 	if issecretvalue(guid) then return end
 	if not self.db.profile.autoJoin then return end
